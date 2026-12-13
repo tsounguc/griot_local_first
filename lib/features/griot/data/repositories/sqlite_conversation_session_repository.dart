@@ -106,12 +106,15 @@ class SqliteConversationSessionRepository
         '''
         SELECT id, title, created_at, updated_at
         FROM conversation_sessions
-        WHERE updated_at < ?
-           OR (updated_at = ? AND id > ?)
+        WHERE updated_at <= ?
+        AND (
+          updated_at < ?
+          OR (updated_at = ? AND id > ?)
+        )
         ORDER BY updated_at DESC, id ASC
         LIMIT ?;
         ''',
-        [cursorTimestamp, cursorTimestamp, cursor.id, limit],
+        [cursorTimestamp, cursorTimestamp, cursorTimestamp, cursor.id, limit],
       );
     }
 
