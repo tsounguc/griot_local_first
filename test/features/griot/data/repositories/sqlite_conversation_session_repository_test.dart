@@ -1,8 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:griot/features/griot/data/datasources/local/griot_database.dart';
 import 'package:griot/features/griot/data/repositories/sqlite_conversation_session_repository.dart';
 import 'package:griot/features/griot/domain/entities/conversation_session.dart';
 import 'package:griot/features/griot/domain/entities/conversation_session_cursor.dart';
+import 'package:griot/features/griot/domain/entities/new_conversation_message.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 void main() {
   group('SqliteConversationSessionRepository', () {
@@ -298,5 +302,342 @@ void main() {
 
       expect(() => sessions.add(session), throwsA(isA<UnsupportedError>()));
     });
+
+    // TEST 17
+    test('appends and persists the first message', () async {
+      final session = createTestSession();
+
+      await repository.createSession(session);
+
+      final message = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'user', content: 'Hello GRIOT'),
+      );
+
+      expect(message.id, isNotEmpty);
+      expect(message.sessionId, session.id);
+      expect(message.sequenceNumber, 1);
+      expect(message.role, 'user');
+      expect(message.content, 'Hello GRIOT');
+
+      final rows = griotDatabase.database.select(
+        'SELECT * FROM messages WHERE session_id = ?;',
+        [session.id],
+      );
+
+      expect(rows.length, 1);
+
+      final row = rows.first;
+
+      expect(row['id'], message.id);
+      expect(row['session_id'], message.sessionId);
+      expect(row['sequence_number'], 1);
+      expect(row['role'], message.role);
+      expect(row['content'], message.content);
+      expect(row['created_at'], message.createdAt.microsecondsSinceEpoch);
+    });
+
+    // TEST 18
+    test('allocates increasing message sequence numbers', () async {
+      final session = createTestSession();
+
+      await repository.createSession(session);
+
+      final first = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'user', content: 'First message'),
+      );
+
+      final second = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'assistant', content: 'Second message'),
+      );
+
+      final third = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'user', content: 'Third message'),
+      );
+
+      expect(first.sequenceNumber, 1);
+      expect(second.sequenceNumber, 2);
+      expect(third.sequenceNumber, 3);
+
+      expect({first.id, second.id, third.id}.length, 3);
+
+      final rows = griotDatabase.database.select(
+        '''
+    SELECT sequence_number
+    FROM messages
+    WHERE session_id = ?
+    ORDER BY sequence_number ASC;
+    ''',
+        [session.id],
+      );
+
+      expect(
+        rows.map((row) => row['sequence_number']),
+        orderedEquals([1, 2, 3]),
+      );
+    });
+
+    // TEST 19
+    test('maintains independent sequence numbers across sessions', () async {
+      final sessionA = createTestSession(id: 'session-A');
+      final sessionB = createTestSession(id: 'session-B');
+
+      await repository.createSession(sessionA);
+      await repository.createSession(sessionB);
+
+      final messageA1 = await repository.appendMessage(
+        sessionA.id,
+        NewConversationMessage(role: 'user', content: 'Message A1'),
+      );
+
+      final messageB1 = await repository.appendMessage(
+        sessionB.id,
+        NewConversationMessage(role: 'user', content: 'Message B1'),
+      );
+
+      final messageA2 = await repository.appendMessage(
+        sessionA.id,
+        NewConversationMessage(role: 'assistant', content: 'Message A2'),
+      );
+
+      expect(messageA1.sequenceNumber, 1);
+      expect(messageB1.sequenceNumber, 1);
+      expect(messageA2.sequenceNumber, 2);
+
+      final rowsA = griotDatabase.database.select(
+        'SELECT * FROM messages WHERE session_id = ?;',
+        [sessionA.id],
+      );
+
+      final rowsB = griotDatabase.database.select(
+        'SELECT * FROM messages WHERE session_id = ?;',
+        [sessionB.id],
+      );
+
+      expect(rowsA.length, 2);
+      expect(rowsB.length, 1);
+    });
+
+    // TEST 20
+    test('updates session metadata when appending a message', () async {
+      final session = createTestSession(updatedAt: DateTime(2020, 1, 1));
+
+      await repository.createSession(session);
+
+      final message = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'user', content: 'New message'),
+      );
+
+      final updatedSession = await repository.getSession(session.id);
+
+      expect(updatedSession, isNotNull);
+
+      expect(updatedSession!.updatedAt, message.createdAt);
+
+      expect(updatedSession.updatedAt.isAfter(session.updatedAt), isTrue);
+
+      expect(updatedSession.createdAt, session.createdAt);
+      expect(updatedSession.title, session.title);
+      expect(updatedSession.id, session.id);
+    });
+
+    // TEST 21
+    test('rejects messages for nonexistent sessions', () async {
+      await expectLater(
+        repository.appendMessage(
+          'nonexistent',
+          NewConversationMessage(role: 'user', content: 'Orphan message'),
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      final rows = griotDatabase.database.select('SELECT * FROM messages;');
+
+      expect(rows, isEmpty);
+
+      // Verify that the failed transaction did not
+      // leave the database in an unusable state.
+      final session = createTestSession();
+
+      await repository.createSession(session);
+
+      final message = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'user', content: 'Valid message'),
+      );
+
+      expect(message.sequenceNumber, 1);
+    });
+
+    // TEST 22
+    test('rolls back message insertion when metadata update fails', () async {
+      final session = createTestSession();
+
+      await repository.createSession(session);
+
+      griotDatabase.database.execute('''
+    CREATE TRIGGER fail_session_update
+    BEFORE UPDATE ON conversation_sessions
+    BEGIN
+      SELECT RAISE(ABORT, 'Simulated update failure');
+    END;
+    ''');
+
+      await expectLater(
+        repository.appendMessage(
+          session.id,
+          NewConversationMessage(
+            role: 'user',
+            content: 'This message must be rolled back',
+          ),
+        ),
+        throwsA(isA<SqliteException>()),
+      );
+
+      final rows = griotDatabase.database.select(
+        'SELECT * FROM messages WHERE session_id = ?;',
+        [session.id],
+      );
+
+      expect(rows, isEmpty);
+
+      final retrieved = await repository.getSession(session.id);
+
+      expect(retrieved!.updatedAt, session.updatedAt);
+
+      // Remove the simulated failure.
+      griotDatabase.database.execute('DROP TRIGGER fail_session_update;');
+
+      // Verify that subsequent writes still work.
+      final message = await repository.appendMessage(
+        session.id,
+        NewConversationMessage(role: 'user', content: 'Successful message'),
+      );
+
+      expect(message.sequenceNumber, 1);
+    });
+
+    // TEST 23
+    test('preserves all messages across multiple append requests', () async {
+      final session = createTestSession();
+
+      await repository.createSession(session);
+
+      final messages = await Future.wait(
+        List.generate(
+          100,
+          (index) => repository.appendMessage(
+            session.id,
+            NewConversationMessage(role: 'user', content: 'Message $index'),
+          ),
+        ),
+      );
+
+      expect(messages.length, 100);
+
+      expect(messages.map((message) => message.id).toSet().length, 100);
+
+      final rows = griotDatabase.database.select(
+        '''
+    SELECT sequence_number, content
+    FROM messages
+    WHERE session_id = ?
+    ORDER BY sequence_number ASC;
+    ''',
+        [session.id],
+      );
+
+      expect(rows.length, 100);
+
+      expect(
+        rows.map((row) => row['sequence_number']),
+        orderedEquals(List.generate(100, (index) => index + 1)),
+      );
+
+      expect(
+        rows.map((row) => row['content']),
+        unorderedEquals(List.generate(100, (index) => 'Message $index')),
+      );
+    });
+
+    // TEST 24
+    test(
+      'preserves messages after closing and reopening the database',
+      () async {
+        final directory = Directory.systemTemp.createTempSync(
+          'griot_persistence_test_',
+        );
+
+        final path = '${directory.path}${Platform.pathSeparator}griot.db';
+
+        try {
+          final firstDatabase = GriotDatabase.open(path);
+
+          final session = createTestSession();
+
+          late String messageId;
+
+          try {
+            final firstRepository = SqliteConversationSessionRepository(
+              firstDatabase,
+            );
+
+            await firstRepository.createSession(session);
+
+            final message = await firstRepository.appendMessage(
+              session.id,
+              NewConversationMessage(
+                role: 'user',
+                content: 'Persistent message',
+              ),
+            );
+
+            messageId = message.id;
+          } finally {
+            firstDatabase.close();
+          }
+
+          final reopenedDatabase = GriotDatabase.open(path);
+
+          try {
+            final reopenedRepository = SqliteConversationSessionRepository(
+              reopenedDatabase,
+            );
+
+            final retrieved = await reopenedRepository.getSession(session.id);
+
+            expect(retrieved, isNotNull);
+
+            final rows = reopenedDatabase.database.select(
+              'SELECT * FROM messages WHERE session_id = ?;',
+              [session.id],
+            );
+
+            expect(rows.length, 1);
+            expect(rows.first['id'], messageId);
+            expect(rows.first['content'], 'Persistent message');
+            expect(rows.first['sequence_number'], 1);
+
+            final secondMessage = await reopenedRepository.appendMessage(
+              session.id,
+              NewConversationMessage(
+                role: 'assistant',
+                content: 'I remember our conversation',
+              ),
+            );
+
+            expect(secondMessage.sequenceNumber, 2);
+          } finally {
+            reopenedDatabase.close();
+          }
+        } finally {
+          directory.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

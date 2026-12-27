@@ -5,6 +5,7 @@ import 'package:griot/features/griot/domain/entities/conversation_session_cursor
 import 'package:griot/features/griot/domain/entities/new_conversation_message.dart';
 import 'package:griot/features/griot/domain/repositories/conversation_session_repository.dart';
 import 'package:sqlite3/sqlite3.dart';
+import 'package:uuid/uuid.dart';
 
 class SqliteConversationSessionRepository
     implements ConversationSessionRepository {
@@ -13,6 +14,8 @@ class SqliteConversationSessionRepository
   final GriotDatabase _griotDatabase;
 
   Database get _database => _griotDatabase.database;
+
+  final Uuid _uuid = const Uuid();
 
   @override
   Future<void> createSession(ConversationSession session) async {
@@ -126,9 +129,91 @@ class SqliteConversationSessionRepository
   Future<ConversationMessage> appendMessage(
     String sessionId,
     NewConversationMessage message,
-  ) {
-    // TODO: implement appendMessage
-    throw UnimplementedError();
+  ) async {
+    _database.execute('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      // 1. Validate the parent conversation.
+      final sessions = _database.select(
+        '''
+        SELECT id
+        FROM conversation_sessions
+        WHERE id = ?;
+        ''',
+        [sessionId],
+      );
+
+      if (sessions.isEmpty) {
+        throw StateError('Session $sessionId does not exist');
+      }
+
+      // 2. Allocate the next sequence number.
+      final sequenceResult = _database.select(
+        '''
+        SELECT COALESCE(MAX(sequence_number), 0) + 1
+            AS next_sequence_number
+        FROM messages
+        WHERE session_id = ?;
+        ''',
+        [sessionId],
+      );
+
+      final nextSequenceNumber =
+          sequenceResult.first['next_sequence_number'] as int;
+
+      final now = DateTime.now();
+      final timestamp = now.microsecondsSinceEpoch;
+
+      // 3. Construct the record message
+      final recordedMessage = ConversationMessage(
+        id: _uuid.v4(),
+        sessionId: sessionId,
+        role: message.role,
+        content: message.content,
+        createdAt: now,
+        sequenceNumber: nextSequenceNumber,
+      );
+
+      // 4. Persist the message.
+      _database.execute(
+        '''
+        INSERT INTO messages (
+          id,
+          session_id,
+          sequence_number,
+          role,
+          content,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?);
+        ''',
+        [
+          recordedMessage.id,
+          recordedMessage.sessionId,
+          recordedMessage.sequenceNumber,
+          recordedMessage.role,
+          recordedMessage.content,
+          timestamp,
+        ],
+      );
+
+      // 5. Update the conversation metadata.
+      _database.execute(
+        '''
+        UPDATE conversation_sessions
+        SET updated_at = ?
+        WHERE id = ?;
+        ''',
+        [timestamp, sessionId],
+      );
+
+      // 6. Commit both modifications.
+      _database.execute('COMMIT;');
+
+      return recordedMessage;
+    } catch (_) {
+      _database.execute('ROLLBACK;');
+      rethrow;
+    }
   }
 
   @override
