@@ -1,10 +1,7 @@
 import 'package:flutter/material.dart';
 
 class GriotResponse extends StatelessWidget {
-  const GriotResponse({
-    super.key,
-    required this.response,
-  });
+  const GriotResponse({super.key, required this.response});
 
   final String response;
 

@@ -54,11 +54,11 @@ void main() {
           final cursor = database
               .select(
                 '''
-            SELECT id, updated_at
-            FROM conversation_sessions
-            ORDER BY updated_at DESC, id ASC
-            LIMIT 1 OFFSET ?;
-            ''',
+                SELECT id, updated_at
+                FROM conversation_sessions
+                ORDER BY updated_at DESC, id ASC
+                LIMIT 1 OFFSET ?;
+                ''',
                 [offset],
               )
               .first;
